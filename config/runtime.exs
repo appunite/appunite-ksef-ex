@@ -80,7 +80,7 @@ if sync_interval_env = System.get_env("SYNC_INTERVAL_MINUTES") do
        crontab: [
          {sync_cron, KsefHub.Sync.SyncDispatcher}
        ]},
-      {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(15)}
+      {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(60)}
     ]
 end
 

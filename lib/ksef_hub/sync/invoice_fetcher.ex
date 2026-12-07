@@ -14,6 +14,10 @@ defmodule KsefHub.Sync.InvoiceFetcher do
   @max_pages 100
   # KSeF production limits dateRange to 3 months; stay safely under
   @max_range_days 89
+  # Give up instead of sleeping through a long KSeF rate-limit window: the sync
+  # queue has concurrency 1, so a sleeping job would block every other company.
+  @max_rate_limit_wait_s 120
+  @max_rate_limit_retries 3
 
   @spec ksef_client() :: module()
   defp ksef_client, do: Application.get_env(:ksef_hub, :ksef_client, KsefHub.KsefClient.Live)
@@ -58,24 +62,51 @@ defmodule KsefHub.Sync.InvoiceFetcher do
     filters = %{type: ctx.type, date_from: from, date_to: date_to}
     opts = [page_offset: page_offset, page_size: 100]
 
-    case ksef_client().query_invoice_metadata(ctx.token, filters, opts) do
+    case with_rate_limit_retry(fn ->
+           ksef_client().query_invoice_metadata(ctx.token, filters, opts)
+         end) do
       {:ok, %{invoices: [], has_more: false}} ->
         {:ok, count, max_ts, failed}
 
       {:ok, %{invoices: headers} = result} ->
-        {new_count, new_failed, new_max_ts} =
-          process_invoices(ctx, headers, count, failed, max_ts)
+        with {:ok, {new_count, new_failed, new_max_ts}} <-
+               process_invoices(ctx, headers, count, failed, max_ts) do
+          next_action = decide_next_action(result, new_max_ts, max_ts)
 
-        next_action = decide_next_action(result, new_max_ts, max_ts)
-        handle_next_action(next_action, ctx, from, page_offset, new_count, new_failed, new_max_ts)
-
-      {:error, {:rate_limited, retry_after}} ->
-        Logger.warning("Rate limited, waiting #{retry_after}s")
-        Process.sleep(retry_after * 1000 + :rand.uniform(1000))
-        do_fetch(ctx, from, page_offset, count, failed, max_ts)
+          handle_next_action(
+            next_action,
+            ctx,
+            from,
+            page_offset,
+            new_count,
+            new_failed,
+            new_max_ts
+          )
+        end
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  # Retries a KSeF call on 429 only when the requested wait is short and the
+  # retry budget is not exhausted; otherwise returns the `:rate_limited` error
+  # so the Oban job fails fast and is retried later.
+  @spec with_rate_limit_retry((-> result), non_neg_integer()) :: result when result: term()
+  defp with_rate_limit_retry(fun, attempt \\ 0) do
+    case fun.() do
+      {:error, {:rate_limited, wait}}
+      when wait <= @max_rate_limit_wait_s and attempt < @max_rate_limit_retries ->
+        Logger.warning("Rate limited, waiting #{wait}s (retry #{attempt + 1})")
+        Process.sleep(wait * 1000 + :rand.uniform(1000))
+        with_rate_limit_retry(fun, attempt + 1)
+
+      {:error, {:rate_limited, wait}} = error ->
+        Logger.error("Rate limited by KSeF (retry-after #{wait}s), giving up")
+        error
+
+      other ->
+        other
     end
   end
 
@@ -128,32 +159,47 @@ defmodule KsefHub.Sync.InvoiceFetcher do
   end
 
   @spec process_invoices(map(), [map()], non_neg_integer(), non_neg_integer(), DateTime.t() | nil) ::
-          {non_neg_integer(), non_neg_integer(), DateTime.t() | nil}
+          {:ok, {non_neg_integer(), non_neg_integer(), DateTime.t() | nil}}
+          | {:error, {:rate_limited, non_neg_integer()}}
   defp process_invoices(ctx, headers, count, failed, max_ts) do
-    Enum.reduce(headers, {count, failed, max_ts}, fn header,
-                                                     {acc_count, acc_failed, acc_max_ts} ->
+    Enum.reduce_while(headers, {:ok, {count, failed, max_ts}}, fn header, {:ok, acc} ->
       ksef_number = header["ksefNumber"]
 
       case download_and_upsert(ctx, ksef_number, header) do
-        {:ok, invoice, :inserted} ->
-          new_max = pick_max_timestamp(acc_max_ts, invoice.ksef_permanent_storage_date)
-          {acc_count + 1, acc_failed, new_max}
+        {:error, {:rate_limited, _} = reason} ->
+          # Stop the whole fetch: further downloads would only hit the same limit.
+          # Upserts so far are kept; the checkpoint is not advanced.
+          {:halt, {:error, reason}}
 
-        {:ok, invoice, :updated} ->
-          new_max = pick_max_timestamp(acc_max_ts, invoice.ksef_permanent_storage_date)
-          {acc_count, acc_failed, new_max}
-
-        {:error, reason} ->
-          Logger.error("Failed to process invoice #{ksef_number}: #{inspect(reason)}")
-          {acc_count, acc_failed + 1, acc_max_ts}
+        result ->
+          {:cont, {:ok, accumulate_result(result, ksef_number, acc)}}
       end
     end)
+  end
+
+  @spec accumulate_result(
+          {:ok, Invoices.Invoice.t(), :inserted | :updated} | {:error, term()},
+          String.t() | nil,
+          {non_neg_integer(), non_neg_integer(), DateTime.t() | nil}
+        ) :: {non_neg_integer(), non_neg_integer(), DateTime.t() | nil}
+  defp accumulate_result({:ok, invoice, :inserted}, _ksef_number, {count, failed, max_ts}) do
+    {count + 1, failed, pick_max_timestamp(max_ts, invoice.ksef_permanent_storage_date)}
+  end
+
+  defp accumulate_result({:ok, invoice, :updated}, _ksef_number, {count, failed, max_ts}) do
+    {count, failed, pick_max_timestamp(max_ts, invoice.ksef_permanent_storage_date)}
+  end
+
+  defp accumulate_result({:error, reason}, ksef_number, {count, failed, max_ts}) do
+    Logger.error("Failed to process invoice #{ksef_number}: #{inspect(reason)}")
+    {count, failed + 1, max_ts}
   end
 
   @spec download_and_upsert(map(), String.t() | nil, map()) ::
           {:ok, Invoices.Invoice.t(), :inserted | :updated} | {:error, term()}
   defp download_and_upsert(ctx, ksef_number, header) do
-    with {:ok, xml} <- ksef_client().download_invoice(ctx.token, ksef_number),
+    with {:ok, xml} <-
+           with_rate_limit_retry(fn -> ksef_client().download_invoice(ctx.token, ksef_number) end),
          {:ok, parsed} <- Parser.parse(xml) do
       invoice_type = Parser.determine_type(parsed, ctx.nip)
 
