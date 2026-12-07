@@ -69,11 +69,20 @@ defmodule KsefHub.Sync.InvoiceFetcher do
         {:ok, count, max_ts, failed}
 
       {:ok, %{invoices: headers} = result} ->
-        {new_count, new_failed, new_max_ts} =
-          process_invoices(ctx, headers, count, failed, max_ts)
+        with {:ok, {new_count, new_failed, new_max_ts}} <-
+               process_invoices(ctx, headers, count, failed, max_ts) do
+          next_action = decide_next_action(result, new_max_ts, max_ts)
 
-        next_action = decide_next_action(result, new_max_ts, max_ts)
-        handle_next_action(next_action, ctx, from, page_offset, new_count, new_failed, new_max_ts)
+          handle_next_action(
+            next_action,
+            ctx,
+            from,
+            page_offset,
+            new_count,
+            new_failed,
+            new_max_ts
+          )
+        end
 
       {:error, reason} ->
         {:error, reason}
@@ -150,26 +159,40 @@ defmodule KsefHub.Sync.InvoiceFetcher do
   end
 
   @spec process_invoices(map(), [map()], non_neg_integer(), non_neg_integer(), DateTime.t() | nil) ::
-          {non_neg_integer(), non_neg_integer(), DateTime.t() | nil}
+          {:ok, {non_neg_integer(), non_neg_integer(), DateTime.t() | nil}}
+          | {:error, {:rate_limited, non_neg_integer()}}
   defp process_invoices(ctx, headers, count, failed, max_ts) do
-    Enum.reduce(headers, {count, failed, max_ts}, fn header,
-                                                     {acc_count, acc_failed, acc_max_ts} ->
+    Enum.reduce_while(headers, {:ok, {count, failed, max_ts}}, fn header, {:ok, acc} ->
       ksef_number = header["ksefNumber"]
 
       case download_and_upsert(ctx, ksef_number, header) do
-        {:ok, invoice, :inserted} ->
-          new_max = pick_max_timestamp(acc_max_ts, invoice.ksef_permanent_storage_date)
-          {acc_count + 1, acc_failed, new_max}
+        {:error, {:rate_limited, _} = reason} ->
+          # Stop the whole fetch: further downloads would only hit the same limit.
+          # Upserts so far are kept; the checkpoint is not advanced.
+          {:halt, {:error, reason}}
 
-        {:ok, invoice, :updated} ->
-          new_max = pick_max_timestamp(acc_max_ts, invoice.ksef_permanent_storage_date)
-          {acc_count, acc_failed, new_max}
-
-        {:error, reason} ->
-          Logger.error("Failed to process invoice #{ksef_number}: #{inspect(reason)}")
-          {acc_count, acc_failed + 1, acc_max_ts}
+        result ->
+          {:cont, {:ok, accumulate_result(result, ksef_number, acc)}}
       end
     end)
+  end
+
+  @spec accumulate_result(
+          {:ok, Invoices.Invoice.t(), :inserted | :updated} | {:error, term()},
+          String.t() | nil,
+          {non_neg_integer(), non_neg_integer(), DateTime.t() | nil}
+        ) :: {non_neg_integer(), non_neg_integer(), DateTime.t() | nil}
+  defp accumulate_result({:ok, invoice, :inserted}, _ksef_number, {count, failed, max_ts}) do
+    {count + 1, failed, pick_max_timestamp(max_ts, invoice.ksef_permanent_storage_date)}
+  end
+
+  defp accumulate_result({:ok, invoice, :updated}, _ksef_number, {count, failed, max_ts}) do
+    {count, failed, pick_max_timestamp(max_ts, invoice.ksef_permanent_storage_date)}
+  end
+
+  defp accumulate_result({:error, reason}, ksef_number, {count, failed, max_ts}) do
+    Logger.error("Failed to process invoice #{ksef_number}: #{inspect(reason)}")
+    {count, failed + 1, max_ts}
   end
 
   @spec download_and_upsert(map(), String.t() | nil, map()) ::

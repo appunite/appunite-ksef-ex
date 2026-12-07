@@ -6,20 +6,18 @@ defmodule KsefHub.Sync.SyncWorker do
 
   use Oban.Worker, queue: :sync, max_attempts: 3
 
+  # Hard cap on one sync run so a stuck job cannot hold the single-concurrency
+  # sync queue. Enforced inside perform/1 (not via Oban's timeout/1) so the
+  # `after` block still clears the "running" state. Must stay below the
+  # Lifeline `rescue_after` window; long enough for a first 89-day import.
+  @sync_timeout_ms :timer.minutes(45)
+
   require Logger
 
   alias KsefHub.Credentials
   alias KsefHub.Invoices
   alias KsefHub.KsefClient.{Authenticator, TokenManager}
   alias KsefHub.Sync.{Checkpoint, Checkpoints, InvoiceFetcher}
-
-  @doc """
-  Hard cap on one sync run so a stuck job cannot hold the single-concurrency
-  sync queue; kept below the Lifeline `rescue_after` window.
-  """
-  @impl Oban.Worker
-  @spec timeout(Oban.Job.t()) :: timeout()
-  def timeout(_job), do: :timer.minutes(25)
 
   @doc """
   Syncs invoices from KSeF for a single company.
@@ -36,7 +34,7 @@ defmodule KsefHub.Sync.SyncWorker do
     broadcast_sync_running(company_id, true)
 
     try do
-      do_perform(job, company_id)
+      run_with_timeout(job, company_id)
     after
       broadcast_sync_running(company_id, false)
     end
@@ -46,6 +44,25 @@ defmodule KsefHub.Sync.SyncWorker do
   def perform(%Oban.Job{}) do
     Logger.info("Sync skipped: job missing company_id arg")
     :ok
+  end
+
+  @spec run_with_timeout(Oban.Job.t(), Ecto.UUID.t()) ::
+          :ok | {:cancel, term()} | {:error, term()}
+  defp run_with_timeout(job, company_id) do
+    task = Task.async(fn -> do_perform(job, company_id) end)
+
+    case Task.yield(task, @sync_timeout_ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} ->
+        result
+
+      nil ->
+        Logger.error("Sync timed out for company #{company_id} after #{@sync_timeout_ms}ms")
+        store_meta(job, %{"error" => "sync_timeout"})
+        {:error, :sync_timeout}
+
+      {:exit, reason} ->
+        {:error, {:sync_crashed, reason}}
+    end
   end
 
   @spec do_perform(Oban.Job.t(), Ecto.UUID.t()) ::
@@ -126,6 +143,14 @@ defmodule KsefHub.Sync.SyncWorker do
       {:error, reason} -> {:error, {:last_sync_update_failed, reason}}
     end
   end
+
+  # A rate-limited type was skipped (its checkpoint did not advance): fail the
+  # job so Oban retries it instead of waiting for the next dispatcher run.
+  defp handle_sync_result(
+         {:ok, :partial, %{failed: {_type, {:rate_limited, _} = reason}}},
+         _credential
+       ),
+       do: {:error, reason}
 
   defp handle_sync_result({:ok, :partial, _details}, _credential), do: :ok
   defp handle_sync_result({:error, reason}, _credential), do: {:error, reason}

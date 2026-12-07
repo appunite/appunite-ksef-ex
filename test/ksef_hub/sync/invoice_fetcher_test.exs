@@ -172,6 +172,24 @@ defmodule KsefHub.Sync.InvoiceFetcherTest do
                InvoiceFetcher.fetch_all("token", :income, company.nip, company.id, from)
     end
 
+    test "stops processing and propagates a download rate limit", %{company: company} do
+      headers = [
+        %{"ksefNumber" => "RL-001", "permanentStorageDate" => "2026-12-01T10:00:00Z"},
+        %{"ksefNumber" => "RL-002", "permanentStorageDate" => "2026-12-01T10:01:00Z"}
+      ]
+
+      KsefHub.KsefClient.Mock
+      |> expect(:query_invoice_metadata, fn _t, _f, _o ->
+        {:ok, %{invoices: headers, has_more: false, is_truncated: false}}
+      end)
+      |> expect(:download_invoice, 1, fn _t, "RL-001" -> {:error, {:rate_limited, 3_389}} end)
+
+      from = DateTime.add(DateTime.utc_now(), -3600)
+
+      assert {:error, {:rate_limited, 3_389}} =
+               InvoiceFetcher.fetch_all("token", :income, company.nip, company.id, from)
+    end
+
     test "links correction invoice to existing original during sync", %{company: company} do
       correction_xml = File.read!("test/support/fixtures/sample_correction.xml")
       storage_date = DateTime.to_iso8601(DateTime.utc_now())

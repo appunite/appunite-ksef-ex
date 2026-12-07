@@ -33,7 +33,7 @@ config :ksef_hub, Oban,
      crontab: [
        {"0 * * * *", KsefHub.Sync.SyncDispatcher}
      ]},
-    {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(30)}
+    {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(60)}
   ],
   queues: [sync: 1, default: 5, exports: 2]
 

@@ -364,11 +364,12 @@ defmodule KsefHub.KsefClient.Live do
     end
   end
 
+  @doc false
   @spec get_retry_after(map()) :: non_neg_integer()
-  defp get_retry_after(%{headers: headers}) do
-    case List.keyfind(headers, "retry-after", 0) do
-      {_, value} -> String.to_integer(value)
-      nil -> 5
+  def get_retry_after(%{headers: headers}) do
+    case Map.get(headers, "retry-after") do
+      [value | _] -> String.to_integer(value)
+      _ -> 5
     end
   rescue
     _ -> 5
