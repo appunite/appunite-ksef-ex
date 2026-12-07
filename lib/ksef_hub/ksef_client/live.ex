@@ -29,11 +29,28 @@ defmodule KsefHub.KsefClient.Live do
   defp req_options do
     [
       receive_timeout: @receive_timeout,
-      retry: :transient,
+      retry: &retry_transient_except_rate_limit/2,
       max_retries: @retry_count,
       retry_delay: @retry_delay
     ]
   end
+
+  # Like Req's `:transient` retry, but never retries 429: Req would sleep for the
+  # full `Retry-After` (observed: ~56 min), blocking the single-concurrency sync
+  # queue. 429s are surfaced to the caller as `{:error, {:rate_limited, secs}}`.
+  @spec retry_transient_except_rate_limit(Req.Request.t(), Req.Response.t() | Exception.t()) ::
+          boolean()
+  defp retry_transient_except_rate_limit(_request, %Req.Response{status: 429}), do: false
+
+  defp retry_transient_except_rate_limit(_request, %Req.Response{status: status}),
+    do: status in [408, 500, 502, 503, 504]
+
+  defp retry_transient_except_rate_limit(_request, %{__exception__: true} = exception),
+    do:
+      match?(
+        %Req.TransportError{reason: reason} when reason in [:timeout, :econnrefused, :closed],
+        exception
+      )
 
   @spec req_options_no_retry() :: keyword()
   defp req_options_no_retry do

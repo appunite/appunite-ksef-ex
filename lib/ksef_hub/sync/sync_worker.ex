@@ -14,6 +14,14 @@ defmodule KsefHub.Sync.SyncWorker do
   alias KsefHub.Sync.{Checkpoint, Checkpoints, InvoiceFetcher}
 
   @doc """
+  Hard cap on one sync run so a stuck job cannot hold the single-concurrency
+  sync queue; kept below the Lifeline `rescue_after` window.
+  """
+  @impl Oban.Worker
+  @spec timeout(Oban.Job.t()) :: timeout()
+  def timeout(_job), do: :timer.minutes(25)
+
+  @doc """
   Syncs invoices from KSeF for a single company.
 
   Expects `%{"company_id" => uuid}` in the job args. Loads the company's

@@ -14,6 +14,10 @@ defmodule KsefHub.Sync.InvoiceFetcher do
   @max_pages 100
   # KSeF production limits dateRange to 3 months; stay safely under
   @max_range_days 89
+  # Give up instead of sleeping through a long KSeF rate-limit window: the sync
+  # queue has concurrency 1, so a sleeping job would block every other company.
+  @max_rate_limit_wait_s 120
+  @max_rate_limit_retries 3
 
   @spec ksef_client() :: module()
   defp ksef_client, do: Application.get_env(:ksef_hub, :ksef_client, KsefHub.KsefClient.Live)
@@ -58,7 +62,9 @@ defmodule KsefHub.Sync.InvoiceFetcher do
     filters = %{type: ctx.type, date_from: from, date_to: date_to}
     opts = [page_offset: page_offset, page_size: 100]
 
-    case ksef_client().query_invoice_metadata(ctx.token, filters, opts) do
+    case with_rate_limit_retry(fn ->
+           ksef_client().query_invoice_metadata(ctx.token, filters, opts)
+         end) do
       {:ok, %{invoices: [], has_more: false}} ->
         {:ok, count, max_ts, failed}
 
@@ -69,13 +75,29 @@ defmodule KsefHub.Sync.InvoiceFetcher do
         next_action = decide_next_action(result, new_max_ts, max_ts)
         handle_next_action(next_action, ctx, from, page_offset, new_count, new_failed, new_max_ts)
 
-      {:error, {:rate_limited, retry_after}} ->
-        Logger.warning("Rate limited, waiting #{retry_after}s")
-        Process.sleep(retry_after * 1000 + :rand.uniform(1000))
-        do_fetch(ctx, from, page_offset, count, failed, max_ts)
-
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  # Retries a KSeF call on 429 only when the requested wait is short and the
+  # retry budget is not exhausted; otherwise returns the `:rate_limited` error
+  # so the Oban job fails fast and is retried later.
+  @spec with_rate_limit_retry((-> result), non_neg_integer()) :: result when result: term()
+  defp with_rate_limit_retry(fun, attempt \\ 0) do
+    case fun.() do
+      {:error, {:rate_limited, wait}}
+      when wait <= @max_rate_limit_wait_s and attempt < @max_rate_limit_retries ->
+        Logger.warning("Rate limited, waiting #{wait}s (retry #{attempt + 1})")
+        Process.sleep(wait * 1000 + :rand.uniform(1000))
+        with_rate_limit_retry(fun, attempt + 1)
+
+      {:error, {:rate_limited, wait}} = error ->
+        Logger.error("Rate limited by KSeF (retry-after #{wait}s), giving up")
+        error
+
+      other ->
+        other
     end
   end
 
@@ -153,7 +175,8 @@ defmodule KsefHub.Sync.InvoiceFetcher do
   @spec download_and_upsert(map(), String.t() | nil, map()) ::
           {:ok, Invoices.Invoice.t(), :inserted | :updated} | {:error, term()}
   defp download_and_upsert(ctx, ksef_number, header) do
-    with {:ok, xml} <- ksef_client().download_invoice(ctx.token, ksef_number),
+    with {:ok, xml} <-
+           with_rate_limit_retry(fn -> ksef_client().download_invoice(ctx.token, ksef_number) end),
          {:ok, parsed} <- Parser.parse(xml) do
       invoice_type = Parser.determine_type(parsed, ctx.nip)
 

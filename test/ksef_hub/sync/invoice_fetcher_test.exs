@@ -160,6 +160,18 @@ defmodule KsefHub.Sync.InvoiceFetcherTest do
                InvoiceFetcher.fetch_all("token", :income, company.nip, company.id, from)
     end
 
+    test "gives up immediately when KSeF asks to wait longer than the cap", %{company: company} do
+      KsefHub.KsefClient.Mock
+      |> expect(:query_invoice_metadata, 1, fn _t, _f, _o ->
+        {:error, {:rate_limited, 3_389}}
+      end)
+
+      from = DateTime.add(DateTime.utc_now(), -3600)
+
+      assert {:error, {:rate_limited, 3_389}} =
+               InvoiceFetcher.fetch_all("token", :income, company.nip, company.id, from)
+    end
+
     test "links correction invoice to existing original during sync", %{company: company} do
       correction_xml = File.read!("test/support/fixtures/sample_correction.xml")
       storage_date = DateTime.to_iso8601(DateTime.utc_now())
