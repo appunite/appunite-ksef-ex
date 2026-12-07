@@ -49,11 +49,16 @@ defmodule KsefHub.Sync.SyncWorker do
   @spec run_with_timeout(Oban.Job.t(), Ecto.UUID.t()) ::
           :ok | {:cancel, term()} | {:error, term()}
   defp run_with_timeout(job, company_id) do
-    task = Task.async(fn -> do_perform(job, company_id) end)
+    task = Task.async(fn -> capture(fn -> do_perform(job, company_id) end) end)
 
     case Task.yield(task, @sync_timeout_ms) || Task.shutdown(task, :brutal_kill) do
-      {:ok, result} ->
+      {:ok, {:ok, result}} ->
         result
+
+      {:ok, {:raised, kind, reason, stacktrace}} ->
+        # Re-raise in the job process so Oban records the failure and retries,
+        # after perform/1's `after` block has had the chance to clear the state.
+        :erlang.raise(kind, reason, stacktrace)
 
       nil ->
         Logger.error("Sync timed out for company #{company_id} after #{@sync_timeout_ms}ms")
@@ -63,6 +68,16 @@ defmodule KsefHub.Sync.SyncWorker do
       {:exit, reason} ->
         {:error, {:sync_crashed, reason}}
     end
+  end
+
+  # Catches failures inside the linked task so it exits normally; an abnormal
+  # exit would propagate to the job process and skip perform/1's cleanup.
+  @spec capture((-> result)) :: {:ok, result} | {:raised, atom(), term(), list()}
+        when result: term()
+  defp capture(fun) do
+    {:ok, fun.()}
+  catch
+    kind, reason -> {:raised, kind, reason, __STACKTRACE__}
   end
 
   @spec do_perform(Oban.Job.t(), Ecto.UUID.t()) ::
