@@ -123,6 +123,49 @@ defmodule KsefHub.Sync.SyncWorkerTest do
                SyncWorker.perform(%Oban.Job{args: %{"company_id" => company.id}})
     end
 
+    test "re-raises failures from the sync task and still clears the running state", %{
+      company: company,
+      user: user
+    } do
+      {:ok, encrypted_cert} = Encryption.encrypt("cert-data")
+      {:ok, encrypted_pass} = Encryption.encrypt("cert-pass")
+
+      {:ok, _cred} =
+        Credentials.create_credential(%{
+          nip: company.nip,
+          company_id: company.id,
+          is_active: true
+        })
+
+      insert(:user_certificate,
+        user: user,
+        certificate_data_encrypted: encrypted_cert,
+        certificate_password_encrypted: encrypted_pass,
+        is_active: true
+      )
+
+      future = DateTime.add(DateTime.utc_now(), 600)
+      refresh_future = DateTime.add(DateTime.utc_now(), 48 * 24 * 3600)
+      {:ok, pid} = TokenManager.ensure_started(company.id)
+      Mox.allow(KsefHub.KsefClient.Mock, self(), pid)
+
+      :ok =
+        TokenManager.store_tokens(company.id, "access-tok", "refresh-tok", future, refresh_future)
+
+      Phoenix.PubSub.subscribe(KsefHub.PubSub, "sync:status:#{company.id}")
+
+      expect(KsefHub.KsefClient.Mock, :query_invoice_metadata, fn _t, _f, _o ->
+        raise "boom"
+      end)
+
+      assert_raise RuntimeError, "boom", fn ->
+        SyncWorker.perform(%Oban.Job{args: %{"company_id" => company.id}})
+      end
+
+      assert_received {:sync_running_changed, true}
+      assert_received {:sync_running_changed, false}
+    end
+
     test "re-authenticates and syncs when token is expired", %{company: company, user: user} do
       {:ok, encrypted_cert} = Encryption.encrypt("cert-data")
       {:ok, encrypted_pass} = Encryption.encrypt("cert-pass")
