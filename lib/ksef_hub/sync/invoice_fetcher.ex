@@ -165,7 +165,10 @@ defmodule KsefHub.Sync.InvoiceFetcher do
     Enum.reduce_while(headers, {:ok, {count, failed, max_ts}}, fn header, {:ok, acc} ->
       ksef_number = header["ksefNumber"]
 
-      case download_and_upsert(ctx, ksef_number, header) do
+      case fetch_or_skip(ctx, ksef_number, header) do
+        {:skipped, stored_at} ->
+          {:cont, {:ok, skip_result(acc, stored_at)}}
+
         {:error, {:rate_limited, _} = reason} ->
           # Stop the whole fetch: further downloads would only hit the same limit.
           # Upserts so far are kept; the checkpoint is not advanced.
@@ -176,6 +179,31 @@ defmodule KsefHub.Sync.InvoiceFetcher do
       end
     end)
   end
+
+  # KSeF invoices are immutable and re-parsing uses the stored XML, so an invoice
+  # we already hold needs no download. This matters: KSeF caps downloads (per
+  # second/minute/hour), and re-downloading the same oldest invoices on every
+  # run exhausted the hourly quota before the sync reached newer ones.
+  @spec fetch_or_skip(map(), String.t() | nil, map()) ::
+          {:skipped, DateTime.t() | nil}
+          | {:ok, Invoices.Invoice.t(), :inserted | :updated}
+          | {:error, term()}
+  defp fetch_or_skip(ctx, ksef_number, header) do
+    case ksef_number && Invoices.get_invoice_by_ksef_number(ctx.company_id, ksef_number) do
+      %{xml_file_id: xml_file_id} when not is_nil(xml_file_id) ->
+        {:skipped, parse_header_date(header["permanentStorageDate"])}
+
+      _ ->
+        download_and_upsert(ctx, ksef_number, header)
+    end
+  end
+
+  @spec skip_result(
+          {non_neg_integer(), non_neg_integer(), DateTime.t() | nil},
+          DateTime.t() | nil
+        ) :: {non_neg_integer(), non_neg_integer(), DateTime.t() | nil}
+  defp skip_result({count, failed, max_ts}, stored_at),
+    do: {count, failed, pick_max_timestamp(max_ts, stored_at)}
 
   @spec accumulate_result(
           {:ok, Invoices.Invoice.t(), :inserted | :updated} | {:error, term()},

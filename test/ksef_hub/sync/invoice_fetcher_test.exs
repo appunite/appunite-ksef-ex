@@ -102,17 +102,14 @@ defmodule KsefHub.Sync.InvoiceFetcherTest do
                InvoiceFetcher.fetch_all("token", :income, company.nip, company.id, from)
     end
 
-    test "does not count re-synced (updated) invoices", %{company: company} do
-      xml = File.read!("test/support/fixtures/sample_income.xml")
+    test "skips downloading invoices that are already stored with XML", %{company: company} do
       storage_date = DateTime.to_iso8601(DateTime.utc_now())
 
-      # Pre-insert the invoice with a backdated timestamp so the upsert detects :updated
       insert(:invoice,
         ksef_number: "RESYNC-001",
         company: company,
         seller_nip: "1234567890",
-        type: :income,
-        inserted_at: NaiveDateTime.add(NaiveDateTime.utc_now(), -60)
+        type: :income
       )
 
       KsefHub.KsefClient.Mock
@@ -131,15 +128,13 @@ defmodule KsefHub.Sync.InvoiceFetcherTest do
          }}
       end)
 
-      KsefHub.KsefClient.Mock
-      |> expect(:download_invoice, fn _token, "RESYNC-001" ->
-        {:ok, xml}
-      end)
-
+      # No download_invoice expectation: Mox fails the test if it is called.
       from = DateTime.add(DateTime.utc_now(), -3600)
 
-      assert {:ok, 0, _max_ts, 0} =
+      assert {:ok, 0, max_ts, 0} =
                InvoiceFetcher.fetch_all("token", :income, company.nip, company.id, from)
+
+      assert %DateTime{} = max_ts
     end
 
     test "handles rate limiting with retry", %{company: company} do
