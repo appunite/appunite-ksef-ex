@@ -216,6 +216,10 @@ defmodule KsefHub.Sync.SyncWorker do
         meta = if if_ > 0, do: Map.put(meta, "income_failed", if_), else: meta
         store_meta(job, meta)
 
+        # Already stored invoices are skipped by the fetcher, so link their
+        # corrections here as well, not only when both types succeed.
+        link_corrections(company_id)
+
         {:ok, :partial, %{succeeded: :income, failed: {:expense, reason}}}
 
       {{:error, reason}, {:ok, ec, ef}} ->
@@ -231,6 +235,10 @@ defmodule KsefHub.Sync.SyncWorker do
 
         meta = if ef > 0, do: Map.put(meta, "expense_failed", ef), else: meta
         store_meta(job, meta)
+
+        # Already stored invoices are skipped by the fetcher, so link their
+        # corrections here as well, not only when both types succeed.
+        link_corrections(company_id)
 
         {:ok, :partial, %{succeeded: :expense, failed: {:income, reason}}}
 

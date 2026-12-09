@@ -82,6 +82,58 @@ defmodule KsefHub.Sync.SyncWorkerTest do
       assert updated.last_sync_at != nil
     end
 
+    test "links stored corrections even when one type fails", %{company: company, user: user} do
+      {:ok, encrypted_cert} = Encryption.encrypt("cert-data")
+      {:ok, encrypted_pass} = Encryption.encrypt("cert-pass")
+
+      {:ok, _cred} =
+        Credentials.create_credential(%{
+          nip: company.nip,
+          company_id: company.id,
+          is_active: true
+        })
+
+      insert(:user_certificate,
+        user: user,
+        certificate_data_encrypted: encrypted_cert,
+        certificate_password_encrypted: encrypted_pass,
+        is_active: true
+      )
+
+      original = insert(:invoice, company: company, ksef_number: "ORIG-1", type: :income)
+
+      correction =
+        insert(:invoice,
+          company: company,
+          ksef_number: "CORR-1",
+          type: :income,
+          invoice_kind: :correction,
+          corrected_invoice_ksef_number: "ORIG-1",
+          corrects_invoice_id: nil
+        )
+
+      future = DateTime.add(DateTime.utc_now(), 600)
+      refresh_future = DateTime.add(DateTime.utc_now(), 48 * 24 * 3600)
+      {:ok, pid} = TokenManager.ensure_started(company.id)
+      Mox.allow(KsefHub.KsefClient.Mock, self(), pid)
+
+      :ok =
+        TokenManager.store_tokens(company.id, "access-tok", "refresh-tok", future, refresh_future)
+
+      KsefHub.KsefClient.Mock
+      |> expect(:query_invoice_metadata, fn "access-tok", _f, _o ->
+        {:ok, %{invoices: [], has_more: false, is_truncated: false}}
+      end)
+      |> expect(:query_invoice_metadata, fn "access-tok", _f, _o ->
+        {:error, {:rate_limited, 3_389}}
+      end)
+
+      assert {:error, {:rate_limited, 3_389}} =
+               SyncWorker.perform(%Oban.Job{args: %{"company_id" => company.id}})
+
+      assert Repo.get!(KsefHub.Invoices.Invoice, correction.id).corrects_invoice_id == original.id
+    end
+
     test "returns a retryable error when one type is rate limited", %{
       company: company,
       user: user
