@@ -18,6 +18,16 @@ RUN mkdir config
 COPY config/config.exs config/prod.exs config/
 RUN mix deps.compile
 
+# Fetch Tailwind with curl: the tailwind package's own downloader limits the
+# certificate chain to depth 2, which GitHub's current chain exceeds.
+# Keep the version in sync with `config :tailwind` in config/config.exs.
+ARG TAILWIND_VERSION=4.1.7
+ARG TAILWIND_SHA256=0706292935a9773c6c879e17d23625322e4490e7e8f7a0ad0e688faae4def981
+RUN curl -fsSL --retry 3 -o _build/tailwind-linux-x64 \
+      "https://github.com/tailwindlabs/tailwindcss/releases/download/v${TAILWIND_VERSION}/tailwindcss-linux-x64" && \
+    echo "${TAILWIND_SHA256}  _build/tailwind-linux-x64" | sha256sum -c - && \
+    chmod +x _build/tailwind-linux-x64
+
 # Copy source and compile (must happen before assets.deploy
 # so phoenix-colocated hooks are generated for esbuild)
 COPY priv priv
