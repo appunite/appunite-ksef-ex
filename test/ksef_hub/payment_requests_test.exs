@@ -357,6 +357,24 @@ defmodule KsefHub.PaymentRequestsTest do
       end
     end
 
+    test "keeps the title within 256 characters without cutting the KSeF number" do
+      ksef_number = "1111111111-20261223-ABCDEF123456-7A"
+
+      for length <- [220, 221] do
+        attrs =
+          PaymentRequests.prefill_attrs_from_invoice(%KsefHub.Invoices.Invoice{
+            type: :expense,
+            invoice_number: String.duplicate("9", length),
+            ksef_number: ksef_number
+          })
+
+        assert attrs.title == ksef_number <> " " <> String.duplicate("9", 220)
+
+        changeset = PaymentRequest.changeset(%PaymentRequest{}, attrs)
+        refute Keyword.has_key?(changeset.errors, :title)
+      end
+    end
+
     test "carries both numbers into the bank CSV payment details" do
       attrs =
         PaymentRequests.prefill_attrs_from_invoice(%KsefHub.Invoices.Invoice{

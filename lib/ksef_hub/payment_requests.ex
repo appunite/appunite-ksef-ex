@@ -174,13 +174,19 @@ defmodule KsefHub.PaymentRequests do
     %{}
   end
 
+  # Matches the title limit in PaymentRequest.changeset/2.
+  @max_title_length 256
+
   # Art. 108g of the VAT Act requires the KSeF number in transfer titles from 2027-01-01.
   # It goes first so that a bank truncating a long title cuts the invoice number instead.
   @spec build_transfer_title(Invoice.t()) :: String.t() | nil
   defp build_transfer_title(%Invoice{ksef_number: ksef_number, invoice_number: invoice_number}) do
     case String.trim(ksef_number || "") do
-      "" -> invoice_number
-      number -> String.trim("#{number} #{invoice_number}")
+      "" ->
+        invoice_number
+
+      number ->
+        "#{number} #{invoice_number}" |> String.slice(0, @max_title_length) |> String.trim()
     end
   end
 
