@@ -2,6 +2,7 @@ defmodule KsefHub.PaymentRequestsTest do
   use KsefHub.DataCase, async: true
 
   alias KsefHub.PaymentRequests
+  alias KsefHub.PaymentRequests.PaymentRequest
 
   import KsefHub.Factory
 
@@ -328,6 +329,54 @@ defmodule KsefHub.PaymentRequestsTest do
       assert attrs.recipient_name == "Buyer Co"
       assert attrs.recipient_nip == "9876543210"
       assert attrs.iban == ""
+    end
+
+    for type <- [:expense, :income] do
+      test "titles #{type} payment with KSeF number followed by invoice number" do
+        attrs =
+          PaymentRequests.prefill_attrs_from_invoice(%KsefHub.Invoices.Invoice{
+            type: unquote(type),
+            invoice_number: "FV/2026/12/001",
+            ksef_number: "1111111111-20261223-ABCDEF123456-7A"
+          })
+
+        assert attrs.title == "1111111111-20261223-ABCDEF123456-7A FV/2026/12/001"
+      end
+    end
+
+    test "titles payment with invoice number when KSeF number is blank" do
+      for ksef_number <- [nil, "", "  "] do
+        attrs =
+          PaymentRequests.prefill_attrs_from_invoice(%KsefHub.Invoices.Invoice{
+            type: :expense,
+            invoice_number: "FV/001",
+            ksef_number: ksef_number
+          })
+
+        assert attrs.title == "FV/001"
+      end
+    end
+
+    test "carries both numbers into the bank CSV payment details" do
+      attrs =
+        PaymentRequests.prefill_attrs_from_invoice(%KsefHub.Invoices.Invoice{
+          type: :expense,
+          seller_name: "Seller Co",
+          seller_nip: "1111111111",
+          gross_amount: Decimal.new("1230.00"),
+          invoice_number: "FV/2026/12/001",
+          ksef_number: "1111111111-20261223-ABCDEF123456-7A",
+          iban: "PL61109010140000071219812874"
+        })
+
+      csv =
+        %PaymentRequest{}
+        |> PaymentRequest.changeset(attrs)
+        |> Ecto.Changeset.apply_action!(:insert)
+        |> then(&PaymentRequests.build_csv([&1], "PL27114020040000300201355387"))
+
+      assert csv =~
+               ",/NIP/1111111111/1111111111-20261223-ABCDEF123456-7A FV/2026/12/001,"
     end
   end
 

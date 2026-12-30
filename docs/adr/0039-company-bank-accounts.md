@@ -32,6 +32,10 @@ Add a `company_bank_accounts` table with `company_id`, `currency` (3-letter ISO 
 
 Add a nullable `recipient_nip` string field to `payment_requests`. Pre-filled from `seller_nip` (expense) or `buyer_nip` (income) when creating from an invoice. Stored directly on the payment request so it works for standalone (no-invoice) payment requests too.
 
+### Default transfer title (updated 2026-12-30)
+
+When a payment request is pre-filled from an invoice, its title defaults to `<ksef_number> <invoice_number>`, or just the invoice number when there is no KSeF number. Art. 108g of the VAT Act requires the KSeF number (or a collective identifier) in transfer titles for payments made from 2027-01-01, including payments for earlier invoices. The KSeF number comes first so that a bank truncating a long title does not cut it. Users can still edit the title; existing payment requests are not changed, and API clients supply their own title.
+
 ### New CSV format
 
 The CSV builder now produces 7 columns:
