@@ -528,6 +528,29 @@ defmodule KsefHub.ExportsTest do
     end
   end
 
+  describe "list_exportable_invoices/1" do
+    test "does not load file contents", %{user: user, company: company} do
+      insert(:invoice,
+        company: company,
+        issue_date: ~D[2026-01-15],
+        type: :expense,
+        expense_approval_status: :approved
+      )
+
+      batch =
+        insert(:export_batch,
+          user: user,
+          company: company,
+          date_from: ~D[2026-01-01],
+          date_to: ~D[2026-01-31]
+        )
+
+      assert [invoice] = Exports.list_exportable_invoices(batch)
+      refute Ecto.assoc_loaded?(invoice.xml_file)
+      refute Ecto.assoc_loaded?(invoice.pdf_file)
+    end
+  end
+
   describe "export ordering" do
     test "sale-date batches are ordered by the effective sale date", %{
       user: user,
@@ -720,6 +743,75 @@ defmodule KsefHub.ExportsTest do
 
       downloads = Repo.all(InvoiceDownload)
       assert length(downloads) == 2
+    end
+
+    test "packs the CSV, uploaded and rendered PDFs, and errors into the ZIP", %{
+      user: user,
+      company: company
+    } do
+      Mox.stub(KsefHub.PdfRenderer.Mock, :generate_pdf, fn
+        "<ok/>", _meta -> {:ok, "rendered-pdf"}
+        "<broken/>", _meta -> {:error, :render_failed}
+      end)
+
+      attrs = [company: company, type: :expense, expense_approval_status: :approved]
+
+      insert(
+        :invoice,
+        attrs ++
+          [
+            invoice_number: "uploaded",
+            ksef_number: nil,
+            issue_date: ~D[2026-01-10],
+            xml_file: nil,
+            pdf_file: insert(:file, content: "uploaded-pdf", content_type: "application/pdf")
+          ]
+      )
+
+      insert(
+        :invoice,
+        attrs ++
+          [
+            invoice_number: "rendered",
+            ksef_number: nil,
+            issue_date: ~D[2026-01-11],
+            xml_file: insert(:file, content: "<ok/>")
+          ]
+      )
+
+      insert(
+        :invoice,
+        attrs ++
+          [
+            invoice_number: "broken",
+            ksef_number: nil,
+            issue_date: ~D[2026-01-12],
+            xml_file: insert(:file, content: "<broken/>")
+          ]
+      )
+
+      batch =
+        insert(:export_batch,
+          user: user,
+          company: company,
+          date_from: ~D[2026-01-01],
+          date_to: ~D[2026-01-31]
+        )
+
+      assert :ok = Exports.generate_export(batch)
+
+      %{zip_file: zip_file} = Exports.get_batch_with_file!(company.id, user.id, batch.id)
+      {:ok, entries} = :zip.unzip(zip_file.content, [:memory])
+
+      assert [
+               {~c"summary.csv", csv},
+               {~c"0001_uploaded.pdf", "uploaded-pdf"},
+               {~c"0002_rendered.pdf", "rendered-pdf"},
+               {~c"_errors.txt", "broken: :render_failed\n"}
+             ] = entries
+
+      assert csv =~ "uploaded"
+      assert csv =~ "broken"
     end
 
     test "completes successfully with zero invoices", %{user: user, company: company} do

@@ -49,6 +49,7 @@ Non-obvious invariants that affect multiple features. Violating these is usually
 | Public invoice tokens are stored as **SHA-256 digests only** — raw bearer tokens are never persisted; each "copy link" call rotates the token and invalidates the previous URL | ADR-0046 |
 | Export CSV uses **semicolons** as delimiter (comma-delimited files don't open correctly in Polish-locale Windows Excel) | — |
 | Duplicate invoices (`duplicate_of_id` is set) are excluded from exports | `exports.ex` |
+| Exports load and compress invoice files **one at a time** — never preload file contents for a whole batch (OOM-kills the container) | `exports.ex`, `exports/zip_builder.ex` |
 | All company-scoped routes are prefixed with `/c/:company_id` | ADR-0027 |
 
 ---

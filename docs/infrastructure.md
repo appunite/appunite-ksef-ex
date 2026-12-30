@@ -14,7 +14,7 @@ Overview of deployment topology, CI/CD pipeline, cloud configuration, and sideca
                         │  ┌───────────────────────────────────────┐  │
                         │  │ ksef-hub · port 4000                  │  │
                         │  │ Elixir/Phoenix release                 │  │
-                        │  │ 512Mi RAM · 1 CPU · 80 concurrent req │  │
+                        │  │ 1Gi RAM · 1 CPU · 80 concurrent req   │  │
                         │  │ /healthz startup + liveness probes    │  │
                         │  └──────────────┬────────────────────────┘  │
                         │                 │ localhost                  │
