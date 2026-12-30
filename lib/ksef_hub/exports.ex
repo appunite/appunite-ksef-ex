@@ -61,9 +61,7 @@ defmodule KsefHub.Exports do
 
     with {:ok, batch} <- mark_processing(batch),
          invoices <- list_exportable_invoices(batch),
-         {pdf_files, errors} <- resolve_pdfs(invoices),
-         csv_binary <- CsvBuilder.build(invoices),
-         {:ok, zip_binary} <- ZipBuilder.build(pdf_files, csv_binary, errors: errors),
+         zip_binary <- build_zip(invoices),
          {:ok, file} <- store_zip_file(batch, zip_binary),
          {:ok, _batch} <- finalize_batch(batch, file.id, invoices) do
       broadcast_status(batch.company_id, batch.id, :completed)
@@ -84,13 +82,17 @@ defmodule KsefHub.Exports do
 
   Includes all approved invoices (including ones marked as excluded —
   the excluded flag is for analytics only, not for export filtering).
+
+  File contents are deliberately not preloaded: `generate_export/1` loads them one
+  invoice at a time, because holding a whole month of them exhausts the container's
+  memory.
   """
   @spec list_exportable_invoices(ExportBatch.t()) :: [Invoice.t()]
   def list_exportable_invoices(%ExportBatch{} = batch) do
     batch
     |> exportable_invoices_query()
     |> order_by_date_field(batch.date_field)
-    |> preload([:category, :xml_file, :pdf_file, :created_by, :inbound_email])
+    |> preload([:category, :created_by, :inbound_email])
     |> Repo.all()
   end
 
@@ -219,23 +221,37 @@ defmodule KsefHub.Exports do
     |> Repo.update()
   end
 
-  @spec resolve_pdfs([Invoice.t()]) :: {[{String.t(), binary()}], [String.t()]}
-  defp resolve_pdfs(invoices) do
-    invoices
-    |> Enum.with_index(1)
-    |> Enum.reduce({[], []}, fn {invoice, idx}, {files, errors} ->
-      case resolve_pdf(invoice) do
-        {:ok, pdf_binary} ->
-          filename = build_pdf_filename(invoice, idx)
-          {[{filename, pdf_binary} | files], errors}
+  # Adds one invoice at a time so only a single invoice's files are held
+  # uncompressed at any moment.
+  @spec build_zip([Invoice.t()]) :: binary()
+  defp build_zip(invoices) do
+    zip = ZipBuilder.add(ZipBuilder.new(), "summary.csv", CsvBuilder.build(invoices))
 
-        {:error, reason} ->
-          error = "#{invoice.invoice_number || invoice.id}: #{inspect(reason)}"
-          {files, [error | errors]}
-      end
-    end)
-    |> then(fn {files, errors} -> {Enum.reverse(files), Enum.reverse(errors)} end)
+    {zip, errors} =
+      invoices
+      |> Enum.with_index(1)
+      |> Enum.reduce({zip, []}, &add_invoice_pdf/2)
+
+    zip |> add_errors(Enum.reverse(errors)) |> ZipBuilder.finish()
   end
+
+  @spec add_invoice_pdf({Invoice.t(), pos_integer()}, {ZipBuilder.t(), [String.t()]}) ::
+          {ZipBuilder.t(), [String.t()]}
+  defp add_invoice_pdf({invoice, idx}, {zip, errors}) do
+    case invoice |> Repo.preload([:xml_file, :pdf_file]) |> resolve_pdf() do
+      {:ok, pdf_binary} ->
+        {ZipBuilder.add(zip, build_pdf_filename(invoice, idx), pdf_binary), errors}
+
+      {:error, reason} ->
+        {zip, ["#{invoice.invoice_number || invoice.id}: #{inspect(reason)}" | errors]}
+    end
+  end
+
+  @spec add_errors(ZipBuilder.t(), [String.t()]) :: ZipBuilder.t()
+  defp add_errors(zip, []), do: zip
+
+  defp add_errors(zip, errors),
+    do: ZipBuilder.add(zip, "_errors.txt", Enum.join(errors, "\n") <> "\n")
 
   @doc "Resolves PDF binary from an invoice's pdf_file or by rendering from xml_file."
   @spec resolve_pdf(Invoice.t()) :: {:ok, binary()} | {:error, term()}
