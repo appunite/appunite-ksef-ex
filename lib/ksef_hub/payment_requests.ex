@@ -133,6 +133,9 @@ defmodule KsefHub.PaymentRequests do
   Returns attribute map pre-filled from an invoice.
 
   For expense invoices the recipient is the seller; for income the recipient is the buyer.
+
+  The title is the KSeF number followed by the invoice number, or just the invoice
+  number when the invoice has no KSeF number.
   """
   @spec prefill_attrs_from_invoice(Invoice.t()) :: map()
   def prefill_attrs_from_invoice(%Invoice{type: :expense} = invoice) do
@@ -142,7 +145,7 @@ defmodule KsefHub.PaymentRequests do
       recipient_address: invoice.seller_address,
       amount: invoice.gross_amount,
       currency: invoice.currency || "PLN",
-      title: invoice.invoice_number,
+      title: build_transfer_title(invoice),
       iban: invoice.iban || "",
       note: build_bank_note(invoice),
       invoice_id: invoice.id
@@ -156,7 +159,7 @@ defmodule KsefHub.PaymentRequests do
       recipient_address: invoice.buyer_address,
       amount: invoice.gross_amount,
       currency: invoice.currency || "PLN",
-      title: invoice.invoice_number,
+      title: build_transfer_title(invoice),
       iban: "",
       note: "",
       invoice_id: invoice.id
@@ -169,6 +172,22 @@ defmodule KsefHub.PaymentRequests do
     )
 
     %{}
+  end
+
+  # Matches the title limit in PaymentRequest.changeset/2.
+  @max_title_length 256
+
+  # Art. 108g of the VAT Act requires the KSeF number in transfer titles from 2027-01-01.
+  # It goes first so that a bank truncating a long title cuts the invoice number instead.
+  @spec build_transfer_title(Invoice.t()) :: String.t() | nil
+  defp build_transfer_title(%Invoice{ksef_number: ksef_number, invoice_number: invoice_number}) do
+    case String.trim(ksef_number || "") do
+      "" ->
+        invoice_number
+
+      number ->
+        "#{number} #{invoice_number}" |> String.slice(0, @max_title_length) |> String.trim()
+    end
   end
 
   @bank_note_fields [
